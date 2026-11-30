@@ -505,6 +505,14 @@ class SoundLibrary:
             self.tabs[index] = (new_name, sounds)
             self._save_to_config()
 
+    def move_tab(self, from_index: int, to_index: int):
+        """Переместить вкладку на новую позицию."""
+        if 0 <= from_index < len(self.tabs) and 0 <= to_index < len(self.tabs) and from_index != to_index:
+            tab = self.tabs.pop(from_index)
+            self.tabs.insert(to_index, tab)
+            self._save_to_config()
+            self._register_all_keybinds()
+
     def add_sound(self, tab_index: int, filepath: str) -> Optional[SoundInfo]:
         """Добавить звук во вкладку. Возвращает SoundInfo или None."""
         if not is_supported_format(filepath):

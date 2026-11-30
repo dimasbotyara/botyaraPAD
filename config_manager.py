@@ -19,6 +19,7 @@ DEFAULT_SETTINGS = {
     "speaker_sink": "",  # Устройство вывода для динамика
     "pass_through_mic": True,
     "theme": "dark",
+    "font_family": "Golos Text",
     "default_play_mode": "both",  # "both", "mic", "speaker"
     "master_volume": 75,
     "allow_overlap": True,  # несколько звуков одновременно
