@@ -10,10 +10,139 @@ import time
 import os
 import re
 import signal
+import array
+import math
+import wave
 from typing import Optional, Callable
 
 import pygame
 import pygame.mixer
+
+
+def _pcm_s16_to_level(raw_bytes: bytes, step: int = 1) -> float:
+    """Вычислить нормализованный по dB уровень (0.0..1.0) из PCM s16le."""
+    n_bytes = len(raw_bytes) - (len(raw_bytes) % 2)
+    if n_bytes < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(raw_bytes[:n_bytes])
+    if step > 1:
+        samples = samples[::step]
+    count = len(samples)
+    if count == 0:
+        return 0.0
+    sq_sum = sum(s * s for s in samples)
+    rms = math.sqrt(sq_sum / count) / 32768.0
+    if rms <= 1e-5:
+        return 0.0
+    db = 20.0 * math.log10(rms)
+    return max(0.0, min(1.0, (db + 52.0) / 50.0))
+
+
+class MicLevelMonitor:
+    """
+    Независимый лёгкий монитор уровня громкости реального микрофона через parec (8 кГц, моно).
+    Не вмешивается в низколатентный поток MicPassthrough.
+    """
+
+    def __init__(self):
+        self._running = False
+        self._lock = threading.Lock()
+        self._parec: Optional[subprocess.Popen] = None
+        self._thread: Optional[threading.Thread] = None
+        self._level: float = 0.0
+        self._device_name: str = ""
+
+    def start(self, source_name: str = "", exclude_prefix: str = "botyaraPAD"):
+        self.stop()
+
+        target = source_name.strip()
+        if not target:
+            target = self._detect_default_source(exclude_prefix)
+        if not target:
+            return
+
+        self._device_name = target
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, args=(target,), daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _detect_default_source(exclude_prefix: str = "botyaraPAD") -> str:
+        sanitized = re.sub(r'[^a-zA-Z0-9_]', '_', exclude_prefix).lower()
+        try:
+            res = subprocess.run(
+                ["pactl", "get-default-source"],
+                capture_output=True, text=True, timeout=3
+            )
+            if res.returncode == 0:
+                name = res.stdout.strip()
+                if name and ".monitor" not in name and sanitized not in name.lower():
+                    return name
+        except Exception:
+            pass
+        return ""
+
+    def _loop(self, target: str):
+        try:
+            proc = subprocess.Popen(
+                [
+                    "parec",
+                    "--device", target,
+                    "--format=s16le",
+                    "--rate=8000",
+                    "--channels=1",
+                    "--latency-msec=40",
+                    "--stream-name=botyaraPAD_meter"
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL
+            )
+            with self._lock:
+                self._parec = proc
+
+            chunk_size = 800  # 400 сэмплов = 50 мс при 8 кГц
+            while self._running and proc.stdout:
+                data = proc.stdout.read(chunk_size)
+                if not data:
+                    break
+                lvl = _pcm_s16_to_level(data)
+                with self._lock:
+                    self._level = lvl
+        except (FileNotFoundError, OSError):
+            pass
+        finally:
+            with self._lock:
+                self._level = 0.0
+
+    def stop(self):
+        self._running = False
+        with self._lock:
+            proc = self._parec
+            self._parec = None
+            self._level = 0.0
+            self._device_name = ""
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+
+    @property
+    def level(self) -> float:
+        with self._lock:
+            return self._level
+
+    @property
+    def is_active(self) -> bool:
+        return self._running and bool(self._device_name)
+
+    @property
+    def device_name(self) -> str:
+        return self._device_name
 
 
 class PipeWireVirtualMic:
@@ -423,6 +552,8 @@ class SoundPlayer:
         self.on_sound_finished: Optional[Callable[[int], None]] = None
         self._monitor_thread: Optional[threading.Thread] = None
         self._monitor_running = False
+        self._envelope_cache: dict[str, list[float]] = {}
+        self._envelope_step = 0.05  # 50 мс на шаг огибающей
 
     def initialize(self, speaker_sink: str = ""):
         """Инициализировать pygame.mixer."""
@@ -538,6 +669,8 @@ class SoundPlayer:
         except pygame.error as e:
             print(f"[SoundPlayer] Ошибка загрузки звука: {e}")
             return -1
+
+        self._get_wav_envelope(wav_path)
 
         # Применяем громкость
         effective_volume = volume * self._master_volume
@@ -785,13 +918,78 @@ class SoundPlayer:
     def master_volume(self) -> float:
         return self._master_volume
 
+    def _get_wav_envelope(self, wav_path: str) -> list[float]:
+        """Получить (или вычислить и закешировать) огибающую уровня WAV по окнам 50 мс."""
+        cached = self._envelope_cache.get(wav_path)
+        if cached is not None:
+            return cached
+
+        envelope = []
+        try:
+            with wave.open(wav_path, "rb") as wf:
+                sampwidth = wf.getsampwidth()
+                nchannels = wf.getnchannels()
+                framerate = wf.getframerate()
+                if sampwidth == 2 and framerate > 0 and nchannels > 0:
+                    frames_per_step = max(1, int(framerate * self._envelope_step))
+                    # Читаем с прореживанием внутри окна для высокой скорости на длинных файлах
+                    step_stride = max(1, (frames_per_step * nchannels) // 200)
+                    while True:
+                        raw = wf.readframes(frames_per_step)
+                        if not raw:
+                            break
+                        envelope.append(_pcm_s16_to_level(raw, step=step_stride))
+        except Exception:
+            envelope = []
+
+        self._envelope_cache[wav_path] = envelope
+        return envelope
+
+    def get_output_level(self) -> float:
+        """Вычислить текущий мгновенный уровень проигрываемых звуков (0.0..1.0)."""
+        now = time.time()
+        peak = 0.0
+        with self._lock:
+            for info in self._channels.values():
+                if info.get("is_paused"):
+                    continue
+                channel = info.get("channel")
+                is_busy = (channel and channel.get_busy()) or ("ffmpeg_proc" in info)
+                if not is_busy:
+                    continue
+
+                vol = max(0.0, min(1.0, info.get("volume", 1.0) * self._master_volume))
+                if vol <= 0.0:
+                    continue
+
+                wav_path = info.get("wav_path", "")
+                env = self._envelope_cache.get(wav_path)
+                if env:
+                    elapsed = max(0.0, now - info.get("start_time", now))
+                    duration = info.get("duration", 0.0)
+                    if duration > 0 and info.get("loop"):
+                        elapsed = elapsed % duration
+                    idx = int(elapsed / self._envelope_step)
+                    if 0 <= idx < len(env):
+                        sample_lvl = env[idx]
+                    else:
+                        sample_lvl = 0.0
+                    # Масштабируем dB-огибающую громкостью воспроизведения
+                    lvl = sample_lvl * (vol ** 0.55)
+                else:
+                    lvl = 0.45 * vol
+
+                if lvl > peak:
+                    peak = lvl
+        return max(0.0, min(1.0, peak))
+
     def get_playing_count(self) -> int:
         """Количество играющих звуков."""
         with self._lock:
             count = 0
             for info in self._channels.values():
                 channel = info.get("channel")
-                if channel and channel.get_busy():
+                if (channel and channel.get_busy()) or ("ffmpeg_proc" in info):
                     count += 1
             return count
 
@@ -829,6 +1027,7 @@ class AudioEngine:
             device_name=config_manager.get("device_name", "botyaraPAD")
         )
         self.mic_passthrough = MicPassthrough()
+        self.mic_monitor = MicLevelMonitor()
         self.player = SoundPlayer()
 
         self._is_started = False
@@ -861,10 +1060,12 @@ class AudioEngine:
             return False
 
         # Запускаем прокидывание микрофона если включено
-        if self.config.get("pass_through_mic", True):
-            source_mic = self.config.get("source_mic", "")
-            if source_mic:
-                self.mic_passthrough.start(source_mic, self.virtual_mic.sink_name)
+        source_mic = self.config.get("source_mic", "")
+        if self.config.get("pass_through_mic", True) and source_mic:
+            self.mic_passthrough.start(source_mic, self.virtual_mic.sink_name)
+
+        # Запускаем лёгкий мониторинг уровня реального микрофона
+        self.mic_monitor.start(source_mic, exclude_prefix=device_name)
 
         self._is_started = True
         print("[AudioEngine] Запущен")
@@ -873,6 +1074,7 @@ class AudioEngine:
     def stop(self):
         """Остановить аудио-движок."""
         self.player.stop_all()
+        self.mic_monitor.stop()
         self.mic_passthrough.stop()
         self.virtual_mic.destroy()
         self.player.shutdown()
@@ -978,6 +1180,17 @@ class AudioEngine:
 
                 ffmpeg_proc.stdout.close()
 
+                # Предварительно кэшируем огибающую и длительность для VU-метра и прогрессбара
+                self.player._get_wav_envelope(wav_path)
+                duration = 0.0
+                try:
+                    with wave.open(wav_path, "rb") as wf:
+                        fr = wf.getframerate()
+                        if fr > 0:
+                            duration = wf.getnframes() / float(fr)
+                except Exception:
+                    pass
+
                 with self.player._lock:
                     self.player._channels[channel_id] = {
                         "channel": None,
@@ -986,6 +1199,10 @@ class AudioEngine:
                         "volume": volume,
                         "play_mode": "mic",
                         "loop": loop,
+                        "start_time": time.time(),
+                        "duration": duration,
+                        "is_paused": False,
+                        "pause_start": 0.0,
                         "ffmpeg_proc": ffmpeg_proc,
                         "pacat_proc": pacat_proc,
                     }
@@ -1030,6 +1247,13 @@ class AudioEngine:
     def get_active_playbacks(self) -> dict:
         """Получить статус и прогресс всех активных воспроизведений."""
         return self.player.get_active_playbacks()
+
+    def get_audio_levels(self) -> tuple[float, float]:
+        """Вернуть текущие уровни громкости: (mic_level, sound_level) в диапазоне 0.0..1.0."""
+        return (self.mic_monitor.level, self.player.get_output_level())
+
+    def is_mic_monitored(self) -> bool:
+        return self.mic_monitor.is_active
 
     def stop_all_sounds(self):
         """Остановить все звуки."""

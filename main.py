@@ -14,6 +14,7 @@ from PyQt5.QtCore import Qt
 from config_manager import ConfigManager
 from sound_manager import SoundLibrary
 from audio_engine import AudioEngine, PipeWireVirtualMic
+from ui_fonts import load_bundled_fonts, apply_app_font, DEFAULT_FONT_FAMILY
 from ui_main import MainWindow
 
 
@@ -31,6 +32,8 @@ def main():
     print("[botyaraPAD] Запуск...")
 
     config = ConfigManager()
+    load_bundled_fonts()
+    apply_app_font(config.get("font_family", DEFAULT_FONT_FAMILY))
     library = SoundLibrary(config)
     engine = AudioEngine(config)
 

@@ -1,3 +1,11 @@
+<div align="center">
+
+![botyaraPAD](assets/banner-en.svg)
+
+**🇬🇧 English** &nbsp;|&nbsp; [🇷🇺 Русский](README.ru.md)
+
+</div>
+
 # 🎧 botyaraPAD
 
 > **A Soundpad alternative for Linux — built for PipeWire, made for gamers, streamers, and memers.**
@@ -27,7 +35,7 @@ Set a default mode globally or override it per sound.
 ### 🎛️ Real Microphone Passthrough
 - Your real mic is piped into the virtual sink via `parec` + `pacat`
 - **Isolated routing** — the loopback goes *only* to the virtual sink, so your own voice never plays back in your headphones (huge QoL, no echo hell)
-- Optional **auto-mute**: silence your real mic while a sound is playing, so listeners get crystal-clear memes without background noise
+- **Real-time mic level monitoring** — live VU-meter in the sidebar tracks your mic input via `parec` alongside sound playback levels
 
 ### 🎼 17+ Supported Audio Formats
 MP3, WAV, OGG, FLAC, M4A, AAC, WMA, OPUS, AIFF, AIF, MP2, AC3, AMR, APE, WEBM, MKA, SPX — all auto-converted to WAV on the fly via `ffmpeg`, cached for instant replay.
@@ -40,25 +48,31 @@ MP3, WAV, OGG, FLAC, M4A, AAC, WMA, OPUS, AIFF, AIF, MP2, AC3, AMR, APE, WEBM, M
 
 ### 📑 Tabs & Organization
 - Unlimited tabs with custom names
-- Rename via double-click, delete via right-click
-- Drag sounds between tabs
-- Reorder sounds by dragging
+- Rename via double-click, delete via right-click, reorder tabs by dragging
+- **Scroll-wheel tab switching** — scroll over the tab bar to switch tabs; overflow navigation buttons (`‹` / `›`) appear automatically when many tabs are open
+- Drag sounds between tabs or reorder sounds within a tab
 - Multi-select (`Ctrl+A`, `Ctrl+Click`, `Shift+Click`) for bulk delete/move
 - **Search** across all tabs — instant filter by name or filename
 
 ### 🎚️ Per-Sound & Master Volume
 - Master volume slider (top bar)
-- Per-sound volume slider — **live-updates the playing stream in real time**
-- **Scroll-wheel on a sound row** to nudge its volume ±5%
-- `pactl set-sink-input-volume` used under the hood for real-time updates without restarting playback
+- Per-sound volume dialog with quick presets (`25%`, `50%`, `75%`, `100%`)
+- **Scroll-wheel on a sound's volume button** to nudge its volume ±5%
+- **Live Audio Level Sidebar** — real-time LED VU-meters showing both your microphone input level (`parec`) and sound playback level (`SoundPlayer` RMS envelope)
 
 ### 🎨 UI Features
-- **Grid or list view** — 1, 2, 3, or 4 columns for your sound tiles
-- **Dark / Light themes** (Catppuccin Mocha & Latte based)
+- **16 built-in themes** (dark and light) with color swatches and live preview in Settings:
+  - Catppuccin Mocha, Catppuccin Frappé, Catppuccin Latte
+  - Gruvbox Dark, Gruvbox Light
+  - Ayu Dark, Ayu Mirage, Ayu Light
+  - Dracula, Nord, Tokyo Night, One Dark Pro, Rosé Pine, Solarized Dark, Solarized Light, AMOLED Black
+- **12 bundled offline fonts** (`assets/fonts/`, 39 static `.ttf` files — no system font dependency) selectable with live preview in Settings:
+  - `Golos Text` (default), `IBM Plex Sans`, `Fira Sans`, `Ubuntu`, `Roboto`, `Source Sans 3`, `Montserrat`, `PT Sans`, `Play`, `Philosopher`, `JetBrains Mono`, `IBM Plex Mono`
+- Crisp HiDPI vector icons rendered via `QPainter` (adapts automatically to any theme)
 - Playback progress bar per sound, with elapsed / total time
-- Pause / resume individual sounds (`SIGSTOP` / `SIGCONT` on ffmpeg+pacat)
+- Pause / resume individual sounds (`SIGSTOP` / `SIGCONT` on ffmpeg+pacat, `Channel.pause/unpause` on pygame)
 - Stop-all button to kill every playing sound instantly
-- Loop mode toggle for the current playing sound
+- Loop mode toggle for launched sounds
 - Native `.desktop` file auto-installed on first run (Wayland icon integration)
 - `Ctrl+F` to focus search
 
@@ -150,7 +164,6 @@ Then in Discord / OBS / your game:
 | **Device name** | Name of the virtual device (default: `botyaraPAD`) |
 | **Real microphone** | Physical mic to pipe into the virtual one |
 | **Pass through real mic** | Enable/disable voice passthrough |
-| **Mute real mic during playback** | Silence your voice while a sound plays |
 
 ### 🔊 Output
 | Setting | Description |
@@ -166,8 +179,8 @@ Then in Discord / OBS / your game:
 ### 🎨 Interface
 | Setting | Description |
 |---|---|
-| **Layout** | List, 2, 3, or 4 columns |
-| **Theme** | Dark (Catppuccin Mocha) or Light (Catppuccin Latte) |
+| **Theme** | 16 dark & light color themes (Catppuccin, Gruvbox, Ayu, Dracula, Nord, Tokyo Night, One Dark, Rosé Pine, Solarized, AMOLED) with live preview |
+| **Font** | 12 bundled offline fonts (`Golos Text`, `IBM Plex Sans`, `Fira Sans`, `Ubuntu`, `Roboto`, `Source Sans 3`, `Montserrat`, `PT Sans`, `Play`, `Philosopher`, `JetBrains Mono`, `IBM Plex Mono`) with live preview |
 
 ---
 
@@ -203,15 +216,20 @@ Then in Discord / OBS / your game:
 ```
 botyaraPAD/
 ├── main.py              # 🎯 Entry point, desktop integration, signal handling
-├── audio_engine.py      # 🔊 PipeWire virtual mic + mic passthrough + sound player
+├── audio_engine.py      # 🔊 PipeWire virtual mic, passthrough, sound player, live audio meters
 ├── sound_manager.py     # 📚 Sound library, ffmpeg conversion, keybind manager
 ├── config_manager.py    # 💾 settings.json + tabs.json persistence
-├── ui_main.py           # 🖼️ Main window, tabs, signals, playback orchestration
-├── ui_settings.py       # ⚙️ Settings dialog
-├── ui_widgets.py        # 🎨 Custom widgets: sound rows, top bar, themes, dialogs
+├── ui_main.py           # 🖼️ Main window, tabs, audio meter sidebar, playback orchestration
+├── ui_settings.py       # ⚙️ Settings dialog with 16-theme & 12-font live preview
+├── ui_widgets.py        # 🎨 Custom widgets: sound rows, SoundTabWidget, VU-meter sidebar, dialogs
+├── ui_themes.py         # 🎨 16 color palettes, theme swatches & dynamic QSS builder
+├── ui_fonts.py          # 🔤 Bundled offline TTF font loader & selector
+├── ui_icons.py          # ✏️ HiDPI QPainter vector icon renderer
 ├── requirements.txt
 ├── assets/
-│   └── icon.png         # App icon (auto-installed as .desktop)
+│   ├── banner-en.svg    # English SVG banner for README.md
+│   ├── banner-ru.svg    # Russian SVG banner for README.ru.md
+│   └── fonts/           # 12 bundled offline font families (39 .ttf files)
 ├── settings.json        # (auto-created) Global settings
 └── tabs.json            # (auto-created) Tabs + sounds + hotkeys
 ```
