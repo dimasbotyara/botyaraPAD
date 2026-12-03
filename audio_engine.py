@@ -409,7 +409,18 @@ class PipeWireVirtualMic:
 class MicPassthrough:
     """
     Прокидывание реального микрофона в виртуальный.
-    Использует parec/pacat, направленные строго в виртуальный sink (botyaraPAD_sink).
+
+    Основной механизм — нативный module-loopback внутри аудиографа
+    (PulseAudio/PipeWire): линк source -> botyaraPAD_sink строится самим
+    сервером и НЕ создаёт отдельного Pulse-потока с собственными
+    latency-параметрами в виртуальном sink'е. Такой посторонний поток
+    (прежняя пара parec -> pacat) конкурировал с потоками воспроизведения
+    звуков в том же sink'е, и звуки переставали попадать в виртуальный
+    микрофон.
+
+    Если module-loopback недоступен (очень старый сервер), используется
+    резервная пара parec -> pacat.
+
     Благодаря этому ваш голос попадает в виртуальный микрофон для Discord/игр,
     но НЕ прослушивается в ваших собственных наушниках/динамиках.
     """
@@ -419,6 +430,9 @@ class MicPassthrough:
         self._lock = threading.Lock()
         self._parec = None
         self._pacat = None
+        self._module_id: Optional[int] = None
+        self._source_name = ""
+        self._sink_name = ""
 
     def start(self, source_name: str, sink_name: str):
         """
@@ -426,59 +440,106 @@ class MicPassthrough:
         строго в sink_name (виртуальный sink).
         """
         with self._lock:
-            if self._is_running:
-                self.stop()
+            self._stop_locked()
 
             if not source_name or not sink_name:
                 print("[MicPassthrough] Не указан источник или приёмник")
                 return
 
-            # Выгружаем возможные застрявшие петли module-loopback
-            self._unload_existing_loopbacks(sink_name)
+            self._source_name = source_name
+            self._sink_name = sink_name
 
-            try:
-                # parec читает из микрофона
-                self._parec = subprocess.Popen(
-                    [
-                        "parec",
-                        "--device", source_name,
-                        "--format=s16le",
-                        "--rate=44100",
-                        "--channels=2",
-                        "--latency-msec=20",
-                        "--process-time=5ms",
-                        "--stream-name=botyaraPAD_mic_in"
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL
-                )
+            # Выгружаем возможные застрявшие петли module-loopback,
+            # ведущие в наш sink (например, после аварийного выхода)
+            self._unload_existing_loopbacks(sink_name, source_name)
 
-                # pacat пишет СТРОГО в виртуальный sink (не в наушники)
-                self._pacat = subprocess.Popen(
-                    [
-                        "pacat",
-                        "--device", sink_name,
-                        "--format=s16le",
-                        "--rate=44100",
-                        "--channels=2",
-                        "--latency-msec=20",
-                        "--process-time=5ms",
-                        "--stream-name=botyaraPAD_mic_out"
-                    ],
-                    stdin=self._parec.stdout,
-                    stderr=subprocess.DEVNULL
-                )
-
-                self._parec.stdout.close()
+            if self._start_loopback_locked(source_name, sink_name):
                 self._is_running = True
-                print(f"[MicPassthrough] Запущено изолированно: {source_name} -> {sink_name}")
+                print(f"[MicPassthrough] Запущено (module-loopback): {source_name} -> {sink_name}")
+                return
 
-            except (FileNotFoundError, OSError) as e:
-                print(f"[MicPassthrough] Ошибка запуска: {e}")
-                self._cleanup_processes()
+            # Резервный путь, если сервер не умеет module-loopback
+            print("[MicPassthrough] module-loopback недоступен, пробуем parec/pacat")
+            if self._start_parec_pacat_locked(source_name, sink_name):
+                self._is_running = True
+                print(f"[MicPassthrough] Запущено (parec/pacat): {source_name} -> {sink_name}")
 
-    def _unload_existing_loopbacks(self, sink_name: str):
-        """Гарантированно выгрузить любые старые петли module-loopback."""
+    def _start_loopback_locked(self, source_name: str, sink_name: str) -> bool:
+        """Загрузить module-loopback; вернуть True при успехе."""
+        try:
+            result = subprocess.run(
+                [
+                    "pactl", "load-module", "module-loopback",
+                    f"source={source_name}",
+                    f"sink={sink_name}",
+                    "latency_msec=20",
+                    "rate=44100",
+                    "channels=2",
+                    # Не даём WirePlumber «переезджать» концам петли при
+                    # смене системных устройств по умолчанию
+                    "source_dont_move=true",
+                    "sink_dont_move=true",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+            print(f"[MicPassthrough] Ошибка запуска module-loopback: {e}")
+            return False
+
+        if result.returncode != 0:
+            # Не глушим stderr: иначе отказы аудиосервера невидимы
+            print(f"[MicPassthrough] module-loopback отклонён: {result.stderr.strip()}")
+            return False
+
+        try:
+            self._module_id = int(result.stdout.strip())
+        except ValueError:
+            print(f"[MicPassthrough] Неожиданный ответ pactl: {result.stdout!r}")
+            return False
+        return True
+
+    def _start_parec_pacat_locked(self, source_name: str, sink_name: str) -> bool:
+        """Резервный путь: parec читает микрофон, pacat пишет в виртуальный sink."""
+        try:
+            # stderr намеренно НЕ глушится, чтобы ошибки были видны в консоли
+            self._parec = subprocess.Popen(
+                [
+                    "parec",
+                    "--device", source_name,
+                    "--format=s16le",
+                    "--rate=44100",
+                    "--channels=2",
+                    "--latency-msec=20",
+                    "--stream-name=botyaraPAD_mic_in"
+                ],
+                stdout=subprocess.PIPE
+            )
+
+            self._pacat = subprocess.Popen(
+                [
+                    "pacat",
+                    "--device", sink_name,
+                    "--format=s16le",
+                    "--rate=44100",
+                    "--channels=2",
+                    "--latency-msec=20",
+                    "--stream-name=botyaraPAD_mic_out"
+                ],
+                stdin=self._parec.stdout
+            )
+
+            self._parec.stdout.close()
+            return True
+
+        except (FileNotFoundError, OSError) as e:
+            print(f"[MicPassthrough] Ошибка запуска parec/pacat: {e}")
+            self._cleanup_processes()
+            return False
+
+    def _unload_existing_loopbacks(self, sink_name: str, source_name: str = ""):
+        """Выгрузить застрявшие петли module-loopback, ведущие в наш sink."""
         try:
             result = subprocess.run(
                 ["pactl", "list", "modules", "short"],
@@ -488,33 +549,57 @@ class MicPassthrough:
             )
             if result.returncode == 0:
                 for line in result.stdout.strip().split("\n"):
-                    if "module-loopback" in line and sink_name in line:
-                        parts = line.split("\t")
-                        if len(parts) >= 1 and parts[0].isdigit():
-                            mod_id = parts[0]
-                            try:
-                                subprocess.run(
-                                    ["pactl", "unload-module", mod_id],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=3
-                                )
-                                print(f"[MicPassthrough] Очищен старый loopback модуль {mod_id}")
-                            except Exception:
-                                pass
+                    if "module-loopback" not in line:
+                        continue
+                    if sink_name not in line:
+                        continue
+                    # Не трогаем чужие петли в тот же sink с другого источника
+                    if source_name and f"source={source_name}" not in line:
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 1 and parts[0].isdigit():
+                        mod_id = parts[0]
+                        try:
+                            subprocess.run(
+                                ["pactl", "unload-module", mod_id],
+                                capture_output=True,
+                                text=True,
+                                timeout=3
+                            )
+                            print(f"[MicPassthrough] Очищен старый loopback модуль {mod_id}")
+                        except Exception:
+                            pass
         except Exception as e:
             print(f"[MicPassthrough] Ошибка при очистке старых loopback: {e}")
 
     def stop(self):
         """Остановить передачу."""
         with self._lock:
-            self._unload_existing_loopbacks("botyaraPAD_sink")
-            self._cleanup_processes()
-            self._is_running = False
+            self._stop_locked()
             print("[MicPassthrough] Остановлено")
 
+    def _stop_locked(self):
+        """Остановить передачу (вызывать под self._lock)."""
+        if self._module_id is not None:
+            try:
+                subprocess.run(
+                    ["pactl", "unload-module", str(self._module_id)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5
+                )
+            except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+                print(f"[MicPassthrough] Ошибка выгрузки module-loopback: {e}")
+            self._module_id = None
+        # Страховочная чистка по ФАКТИЧЕСКОМУ имени sink'а (не хардкод),
+        # чтобы не сносить чужие петли при переименовании устройства
+        if self._sink_name:
+            self._unload_existing_loopbacks(self._sink_name, self._source_name)
+        self._cleanup_processes()
+        self._is_running = False
+
     def _cleanup_processes(self):
-        """Мгновенно завершить процессы."""
+        """Мгновенно завершить резервные процессы parec/pacat."""
         for proc_name in ('_pacat', '_parec'):
             proc = getattr(self, proc_name, None)
             if proc is not None:
@@ -745,7 +830,8 @@ class SoundPlayer:
                         "--format=s16le",
                         "--rate=44100",
                         "--channels=2",
-                        "--latency-msec=10"  # Уменьшили задержку
+                        "--latency-msec=10",  # Уменьшили задержку
+                        "--stream-name=botyaraPAD_sound"
                     ],
                     stdin=ffmpeg_proc.stdout,
                     stderr=subprocess.DEVNULL
