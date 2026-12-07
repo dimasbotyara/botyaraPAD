@@ -6,11 +6,40 @@ botyaraPAD - Config Manager
 
 import json
 import os
+import shutil
+import sys
+from pathlib import Path
 
-# Директория проекта (где лежит этот скрипт)
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-SETTINGS_FILE = os.path.join(PROJECT_DIR, "settings.json")
-TABS_FILE = os.path.join(PROJECT_DIR, "tabs.json")
+
+def _config_dir():
+    """Return the per-user OS configuration directory for botyaraPAD."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = str(Path.home() / "Library" / "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "botyaraPAD"
+
+
+CONFIG_DIR = _config_dir()
+SETTINGS_FILE = str(CONFIG_DIR / "settings.json")
+TABS_FILE = str(CONFIG_DIR / "tabs.json")
+
+
+def _migrate_legacy_config():
+    """Move old project-root config files to the OS config directory once."""
+    project_dir = Path(__file__).resolve().parent
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    for name in ("settings.json", "tabs.json"):
+        legacy = project_dir / name
+        destination = CONFIG_DIR / name
+        if legacy.is_file() and not destination.exists():
+            try:
+                shutil.copy2(legacy, destination)
+            except OSError as exc:
+                print(f"[ConfigManager] Не удалось перенести {legacy}: {exc}")
+
 
 
 DEFAULT_SETTINGS = {
@@ -42,6 +71,7 @@ class ConfigManager:
     """Менеджер конфигурации — загрузка, сохранение, доступ к настройкам."""
 
     def __init__(self):
+        _migrate_legacy_config()
         self.settings = {}
         self.tabs_data = {}
         self.load_settings()

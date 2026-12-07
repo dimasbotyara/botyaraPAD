@@ -134,6 +134,8 @@ pip install -r requirements.txt
 python main.py
 ```
 
+Настройки и вкладки хранятся в конфигурационной папке пользователя: `~/.config/botyaraPAD/` (Linux), `%APPDATA%\\botyaraPAD\\` (Windows) или `~/Library/Application Support/botyaraPAD/` (macOS). Старые `settings.json` и `tabs.json` из корня проекта автоматически копируются туда.
+
 При первом запуске приложение автоматически создаст:
 - Виртуальный микрофон с именем **botyaraPAD**
 - Ярлык `.desktop` в `~/.local/share/applications/`

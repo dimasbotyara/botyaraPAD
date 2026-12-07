@@ -135,6 +135,8 @@ pip install -r requirements.txt
 python main.py
 ```
 
+Settings and tabs are stored in the user's OS configuration directory: `~/.config/botyaraPAD/` (Linux), `%APPDATA%\\botyaraPAD\\` (Windows), or `~/Library/Application Support/botyaraPAD/` (macOS). Existing `settings.json` and `tabs.json` files in the project root are copied there automatically.
+
 On first run, the app creates:
 - A virtual microphone named **botyaraPAD**
 - A `.desktop` entry in `~/.local/share/applications/`
