@@ -5,11 +5,16 @@ botyaraPAD - Bundled Offline Fonts
 
 import os
 import glob
+import sys
 from PyQt5.QtGui import QFontDatabase, QFont
 from PyQt5.QtWidgets import QApplication
 
 
-FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
+# PyInstaller extracts bundled data under _MEIPASS; in a source checkout use
+# the directory containing this module. This keeps resource lookup independent
+# of the current working directory.
+RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+FONTS_DIR = os.path.join(RESOURCE_DIR, "assets", "fonts")
 DEFAULT_FONT_FAMILY = "Golos Text"
 
 # Упорядоченный список встроенных шрифтов (все поддерживают кириллицу и латиницу)
