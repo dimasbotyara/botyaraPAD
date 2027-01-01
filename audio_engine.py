@@ -158,6 +158,8 @@ class PipeWireVirtualMic:
         self.is_active = False
         self._monitor_source_name = ""
         self._sink_name = ""
+        self._active_sink_name = ""
+        self._active_remap_name = ""
 
     @staticmethod
     def cleanup_orphaned_modules(device_name: str = "botyaraPAD"):
@@ -200,6 +202,8 @@ class PipeWireVirtualMic:
         # Всегда предварительно чистим любые дубликаты
         self.cleanup_orphaned_modules(self.device_name)
         self.is_active = False
+        self._active_sink_name = ""
+        self._active_remap_name = ""
 
         sanitized_name = re.sub(r'[^a-zA-Z0-9_]', '_', self.device_name)
 
@@ -226,6 +230,9 @@ class PipeWireVirtualMic:
             self.sink_module_id = int(result.stdout.strip())
             self._sink_name = f"{sanitized_name}_sink"
             self._monitor_source_name = f"{sanitized_name}_sink.monitor"
+            self._active_sink_name = self._sink_name
+            self._active_remap_name = f"{sanitized_name}_mic"
+            self._normalize_sink_volume(self._sink_name)
             print(f"[PipeWire] Null-sink создан, module_id={self.sink_module_id}")
 
         except (subprocess.TimeoutExpired, ValueError, FileNotFoundError) as e:
@@ -258,6 +265,10 @@ class PipeWireVirtualMic:
 
             self.remap_module_id = int(result.stdout.strip())
             self.is_active = True
+            # Виртуальный источник мог получить сохранённую громкость/ mute
+            # из device-restore — принудительно 100%, иначе собеседники
+            # слышат голос тише, чем он есть на самом деле.
+            self._normalize_source_volume(f"{sanitized_name}_mic")
             print(f"[PipeWire] Virtual mic создан: {sanitized_name}_mic, module_id={self.remap_module_id}")
             return True
 
@@ -267,12 +278,54 @@ class PipeWireVirtualMic:
             self.sink_module_id = None
             return False
 
+    def _normalize_source_volume(self, source_name: str):
+        """Снять mute и поставить 100% громкости виртуальному источнику."""
+        if not source_name:
+            return
+        for args in (["set-source-mute", source_name, "0"],
+                     ["set-source-volume", source_name, "100%"]):
+            try:
+                subprocess.run(["pactl", *args], capture_output=True,
+                               text=True, timeout=3)
+            except Exception:
+                pass
+
+    def _normalize_sink_volume(self, sink_name: str):
+        """
+        Снять mute и поставить 100% громкости виртуальному sink'у.
+
+        Громкость sink'а сохраняется device-restore'ом: если однажды она была
+        уменьшена в системном микшере/pavucontrol, то после перезапуска
+        всё, что идёт в виртуальный микрофон (и голос, и звуки), звучит тише.
+        """
+        if not sink_name:
+            return
+        for args in (["set-sink-mute", sink_name, "0"],
+                     ["set-sink-volume", sink_name, "100%"]):
+            try:
+                subprocess.run(["pactl", *args], capture_output=True,
+                               text=True, timeout=3)
+            except Exception:
+                pass
+
     def destroy(self):
-        """Удалить виртуальный микрофон и вычистить все модули."""
+        """
+        Удалить виртуальный микрофон.
+
+        Выгружаем именно СВОИ модули (и подчищаем всё, что осталось от
+        прошлых запусков), но не сносим чужие модули, в аргументах которых
+        случайно встречается имя устройства.
+        """
+        if self.remap_module_id is not None:
+            self._unload_module(self.remap_module_id)
+            self.remap_module_id = None
+        if self.sink_module_id is not None:
+            self._unload_module(self.sink_module_id)
+            self.sink_module_id = None
         self.cleanup_orphaned_modules(self.device_name)
-        self.sink_module_id = None
-        self.remap_module_id = None
         self.is_active = False
+        self._sink_name = ""
+        self._monitor_source_name = ""
         print("[PipeWire] Виртуальный микрофон удалён")
 
     def _unload_module(self, module_id: int):
@@ -464,26 +517,64 @@ class MicPassthrough:
                 self._is_running = True
                 print(f"[MicPassthrough] Запущено (parec/pacat): {source_name} -> {sink_name}")
 
-    def _start_loopback_locked(self, source_name: str, sink_name: str) -> bool:
-        """Загрузить module-loopback; вернуть True при успехе."""
+    @staticmethod
+    def _source_channel_count(source_name: str) -> int:
+        """
+        Узнать число каналов источника (микрофона) в аудиосервере.
+        Нужно, чтобы отключить ремикс в module-loopback, когда микрофон моно:
+        pipewire-pulse принудительно микширует источник к своим 2 каналам, а
+        mono→stereo апмикс в channelmix умножает сигнал на 1/sqrt(2)+1/sqrt(2),
+        то есть голос становится примерно на 3 дБ тише оригинала.
+        """
         try:
             result = subprocess.run(
-                [
-                    "pactl", "load-module", "module-loopback",
-                    f"source={source_name}",
-                    f"sink={sink_name}",
-                    "latency_msec=20",
-                    "rate=44100",
-                    "channels=2",
-                    # Не даём WirePlumber «переезджать» концам петли при
-                    # смене системных устройств по умолчанию
-                    "source_dont_move=true",
-                    "sink_dont_move=true",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10
+                ["pactl", "list", "sources"],
+                capture_output=True, text=True, timeout=5
             )
+            if result.returncode != 0:
+                return 0
+            current = ""
+            for raw in result.stdout.split("\n"):
+                line = raw.strip()
+                if line.startswith("Name:"):
+                    current = line.split(":", 1)[1].strip()
+                elif line.startswith("Sample Specification:") and current == source_name:
+                    m = re.search(r"(\d+)ch", line)
+                    if m:
+                        return int(m.group(1))
+        except Exception:
+            pass
+        return 0
+
+    def _start_loopback_locked(self, source_name: str, sink_name: str) -> bool:
+        """Загрузить module-loopback; вернуть True при успехе."""
+        # Голос из моно-микрофона не должен «перемикшироваться» в стерео:
+        # без remix=false pipewire-pulse применяет channelmix, который для
+        # mono→stereo даёт множитель 1/sqrt(2) на канал (−3 дБ по уровню),
+        # поэтому прокинутый микрофон звучал тише реального.
+        source_channels = self._source_channel_count(source_name)
+        no_remix = source_channels == 1
+        try:
+            cmd = [
+                "pactl", "load-module", "module-loopback",
+                f"source={source_name}",
+                f"sink={sink_name}",
+                "latency_msec=20",
+                "rate=44100",
+                # Не даём WirePlumber «переезжать» концам петли при
+                # смене системных устройств по умолчанию
+                "source_dont_move=true",
+                "sink_dont_move=true",
+            ]
+            if no_remix:
+                # В pipewire-pulse параметр remix инвертирован:
+                # remix=false -> playback stream.dont-remix=true
+                # (каналы микрофона копируются как есть, без -3 дБ)
+                cmd.append("remix=false")
+            else:
+                cmd.append("channels=2")
+
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
             print(f"[MicPassthrough] Ошибка запуска module-loopback: {e}")
             return False
@@ -498,7 +589,98 @@ class MicPassthrough:
         except ValueError:
             print(f"[MicPassthrough] Неожиданный ответ pactl: {result.stdout!r}")
             return False
+
+        # Громкость потока-петли могла быть восстановлена сервером из
+        # stream-restore/WirePlumber (или ранее выставлена в pavucontrol) —
+        # тогда голос приходит в виртуальный микрофон тише реального.
+        # Принудительно ставим 100% и снимаем mute.
+        self._normalize_loopback_streams(self._module_id, source_name)
         return True
+
+    @staticmethod
+    def _sink_inputs() -> list:
+        """
+        Разобрать `pactl list sink-inputs` в список словарей:
+        {"index", "owner_module", "media_name", "volume", "muted"}.
+        Нужно, чтобы отличать нашу петлю и наши звуковые потоки от чужих.
+        """
+        try:
+            result = subprocess.run(
+                ["pactl", "list", "sink-inputs"],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode != 0:
+                return []
+        except Exception:
+            return []
+
+        items = []
+        current = None
+
+        def _flush():
+            if current is not None:
+                items.append(current)
+
+        for raw in result.stdout.split("\n"):
+            line = raw.strip()
+            if line.startswith("Sink Input #"):
+                _flush()
+                try:
+                    idx = int(line.split("#", 1)[1].strip())
+                except ValueError:
+                    idx = None
+                current = {"index": idx, "owner_module": None,
+                           "media_name": "", "volume": "", "muted": ""}
+            elif current is None:
+                continue
+            elif line.startswith("Owner Module:"):
+                try:
+                    current["owner_module"] = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    current["owner_module"] = None
+            elif line.startswith("media.name ="):
+                current["media_name"] = line.split("=", 1)[1].strip().strip('"')
+            elif line.startswith("Volume:"):
+                current["volume"] = line
+            elif line.startswith("Mute:"):
+                current["muted"] = line.split(":", 1)[1].strip()
+        _flush()
+        return [it for it in items if it.get("index") is not None]
+
+    @staticmethod
+    def _normalize_stream_volume(index: int):
+        """Выставить поток 100% и снять mute."""
+        for args in (["set-sink-input-mute", str(index), "0"],
+                     ["set-sink-input-volume", str(index), "100%"]):
+            try:
+                subprocess.run(["pactl", *args], capture_output=True,
+                               text=True, timeout=3)
+            except Exception:
+                pass
+
+    @classmethod
+    def _normalize_loopback_streams(cls, module_id: int, source_name: str = ""):
+        """
+        Выставить громкость 100% и снять mute у потоков нашей петли.
+
+        PulseAudio/PipeWire хранят громкость потоков per-media.role и
+        восстанавливают её при каждом создании потока; module-loopback
+        помечает свои потоки ролью "abstract", поэтому однажды уменьшенная
+        в микшере громкость «петли» остаётся навсегда и делает прокинутый
+        микрофон тише. Здесь мы детерминированно возвращаем 100%.
+        """
+        fixed = []
+        for item in cls._sink_inputs():
+            ours = module_id >= 0 and item.get("owner_module") == module_id
+            if not ours:
+                name = (item.get("media_name") or "").lower()
+                if "loopback" in name:
+                    ours = (not source_name) or (source_name.lower() in name)
+            if ours:
+                cls._normalize_stream_volume(item["index"])
+                fixed.append(item["index"])
+        if fixed:
+            print(f"[MicPassthrough] Громкость петли нормализована: {fixed}")
 
     def _start_parec_pacat_locked(self, source_name: str, sink_name: str) -> bool:
         """Резервный путь: parec читает микрофон, pacat пишет в виртуальный sink."""
@@ -576,7 +758,7 @@ class MicPassthrough:
         """Остановить передачу."""
         with self._lock:
             self._stop_locked()
-            print("[MicPassthrough] Остановлено")
+        print("[MicPassthrough] Остановлено")
 
     def _stop_locked(self):
         """Остановить передачу (вызывать под self._lock)."""
@@ -586,7 +768,7 @@ class MicPassthrough:
                     ["pactl", "unload-module", str(self._module_id)],
                     capture_output=True,
                     text=True,
-                    timeout=5
+                    timeout=2
                 )
             except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
                 print(f"[MicPassthrough] Ошибка выгрузки module-loopback: {e}")
@@ -638,6 +820,7 @@ class SoundPlayer:
         self._monitor_thread: Optional[threading.Thread] = None
         self._monitor_running = False
         self._envelope_cache: dict[str, list[float]] = {}
+        self._envelope_lock = threading.Lock()
         self._envelope_step = 0.05  # 50 мс на шаг огибающей
 
     def initialize(self, speaker_sink: str = ""):
@@ -706,8 +889,8 @@ class SoundPlayer:
         """Мониторинг завершения воспроизведения звуков."""
         while self._monitor_running:
             time.sleep(0.05)  # Уменьшили интервал для более быстрой реакции
+            finished = []
             with self._lock:
-                finished = []
                 for ch_id, info in self._channels.items():
                     channel = info.get("channel")
                     if channel and not channel.get_busy():
@@ -715,11 +898,15 @@ class SoundPlayer:
 
                 for ch_id in finished:
                     self._cleanup_channel(ch_id)
-                    if self.on_sound_finished:
-                        try:
-                            self.on_sound_finished(ch_id)
-                        except Exception as e:
-                            print(f"[SoundPlayer] Ошибка в callback: {e}")
+
+            # Callback'и вызываем ВНЕ удержания lock, иначе возможен
+            # взаимный захват с GUI-потоком (он тоже берёт этот lock)
+            for ch_id in finished:
+                if self.on_sound_finished:
+                    try:
+                        self.on_sound_finished(ch_id)
+                    except Exception as e:
+                        print(f"[SoundPlayer] Ошибка в callback: {e}")
 
     def play(self, wav_path: str, volume: float = 1.0, play_mode: str = "both",
              virtual_sink: str = "", loop: bool = False) -> int:
@@ -793,9 +980,39 @@ class SoundPlayer:
         # Если нужно отправлять в виртуальный микрофон
         if play_mode in ("both", "mic") and virtual_sink:
             self._start_mic_playback(channel_id, wav_path, effective_volume, virtual_sink, loop)
+            self._normalize_sound_streams("botyaraPAD_sound")
 
         print(f"[SoundPlayer] Воспроизведение #{channel_id}: {wav_path}, mode={play_mode}, loop={loop}")
         return channel_id
+
+    @staticmethod
+    def _normalize_sound_streams(stream_name: str, settle_sec: float = 0.35):
+        """
+        Через мгновение после старта звука выставить 100% громкости его
+        sink-input'у.
+
+        Звуки играются в собственный виртуальный sink через pacat, и громкость
+        такого потока может быть восстановлена сервером из stream-restore
+        (например, если её однажды приглушили в системном микшере). Тогда и
+        звуки, и голос приходят собеседникам тише, хотя ползунок в botyaraPAD
+        стоит на 100%.
+        """
+        def _fix():
+            time.sleep(settle_sec)
+            try:
+                fixed = []
+                for item in MicPassthrough._sink_inputs():
+                    name = item.get("media_name") or ""
+                    if stream_name and stream_name.lower() not in name.lower():
+                        continue
+                    MicPassthrough._normalize_stream_volume(item["index"])
+                    fixed.append(item["index"])
+                if fixed:
+                    print(f"[SoundPlayer] Громкость потока звука нормализована: {fixed}")
+            except Exception:
+                pass
+
+        threading.Thread(target=_fix, daemon=True).start()
 
     def _start_mic_playback(self, channel_id: int, wav_path: str,
                             volume: float, sink_name: str, loop: bool):
@@ -1010,6 +1227,13 @@ class SoundPlayer:
         if cached is not None:
             return cached
 
+        # Расчёт огибающей — дёшево, но его могут запросить сразу несколько
+        # потоков (play() из GUI-потока и mic-only из рабочего) — сериализуем
+        with self._envelope_lock:
+            cached = self._envelope_cache.get(wav_path)
+            if cached is not None:
+                return cached
+
         envelope = []
         try:
             with wave.open(wav_path, "rb") as wf:
@@ -1170,7 +1394,6 @@ class AudioEngine:
     def restart(self):
         """Перезапустить (применить новые настройки)."""
         self.stop()
-        time.sleep(0.5)
         self.start()
 
     def set_speaker_sink(self, sink_name: str):
@@ -1230,6 +1453,19 @@ class AudioEngine:
         channel_id = self.player._next_channel_id
         self.player._next_channel_id += 1
 
+        finished = threading.Event()
+
+        def _notify_finished():
+            """Сообщить GUI, что канал завершён (ровно один раз)."""
+            if finished.is_set():
+                return
+            finished.set()
+            if self.player.on_sound_finished:
+                try:
+                    self.player.on_sound_finished(channel_id)
+                except Exception:
+                    pass
+
         def _play():
             try:
                 loop_args = []
@@ -1258,13 +1494,17 @@ class AudioEngine:
                         "--format=s16le",
                         "--rate=44100",
                         "--channels=2",
-                        "--latency-msec=10"
+                        "--latency-msec=10",
+                        "--stream-name=botyaraPAD_sound"
                     ],
                     stdin=ffmpeg_proc.stdout,
                     stderr=subprocess.DEVNULL
                 )
 
                 ffmpeg_proc.stdout.close()
+                # громкость потока могла быть восстановлена сервером из
+                # stream-restore — возвращаем 100%
+                self.player._normalize_sound_streams("botyaraPAD_sound")
 
                 # Предварительно кэшируем огибающую и длительность для VU-метра и прогрессбара
                 self.player._get_wav_envelope(wav_path)
@@ -1303,11 +1543,7 @@ class AudioEngine:
                 with self.player._lock:
                     self.player._channels.pop(channel_id, None)
                     self.player._pacat_processes.pop(channel_id, None)
-                if self.player.on_sound_finished:
-                    try:
-                        self.player.on_sound_finished(channel_id)
-                    except Exception:
-                        pass
+                _notify_finished()
 
         thread = threading.Thread(target=_play, daemon=True)
         thread.start()

@@ -345,9 +345,11 @@ class ElidedLabel(QLabel):
     def paintEvent(self, event):
         painter = QPainter(self)
         metrics = QFontMetrics(self.font())
-        elided = metrics.elidedText(self._full_text, Qt.ElideRight, max(10, self.width()))
         painter.setPen(self.palette().color(self.foregroundRole()))
-        painter.drawText(self.rect(), self.alignment() | Qt.AlignVCenter, elided)
+        # Небольшой отступ справа, чтобы текст не прилипал к краю карточки
+        rect = self.rect().adjusted(0, 0, -2, 0)
+        elided = metrics.elidedText(self._full_text, Qt.ElideRight, max(10, rect.width()))
+        painter.drawText(rect, self.alignment() | Qt.AlignVCenter, elided)
 
 
 # ─── Индикаторы уровня звука (VU-метр и сайдбар) ──────────────────
@@ -676,6 +678,9 @@ class SoundItemWidget(QWidget):
         top_layout.addWidget(self.volume_btn)
 
         # Длительность / Время
+        # ВАЖНО: sound_info.duration_str НЕ блокирует GUI — если длительность
+        # ещё не посчитана, метка покажет «??:??», а значение придёт из
+        # фонового DurationLoader (см. sign_duration_loaded).
         self.duration_label = QLabel(self.sound_info.duration_str)
         self.duration_label.setObjectName("rowDurationLabel")
         self.duration_label.setFixedWidth(88)
@@ -772,27 +777,35 @@ class SoundItemWidget(QWidget):
         self.stop_requested.emit(self.index)
 
     def set_playback_progress(self, elapsed: float, duration: float, is_paused: bool = False):
+        state_changed = (not self._is_playing) or (self._is_paused != is_paused)
         self._is_playing = True
         self._is_paused = is_paused
-        self.stop_btn.setEnabled(True)
+
+        if state_changed:
+            # Тяжёлые операции (перерасчёт стилей и перерисовка иконок)
+            # нужны только при смене состояния, а не 10 раз в секунду
+            self.stop_btn.setEnabled(True)
+
+            self.play_btn.setProperty("playing", "false" if is_paused else "true")
+            self.play_btn.setProperty("paused", "true" if is_paused else "false")
+            self.duration_label.setProperty("playing", "false" if is_paused else "true")
+            self.duration_label.setProperty("paused", "true" if is_paused else "false")
+
+            _repolish(self.play_btn)
+            _repolish(self.stop_btn)
+            _repolish(self.duration_label)
+            self._apply_icons()
 
         if duration > 0:
             pct = int(min(100, max(0, (elapsed / duration) * 100)))
-            self.progress_bar.setValue(pct)
+            if pct != self.progress_bar.value():
+                self.progress_bar.setValue(pct)
 
         elapsed_str = format_duration(elapsed)
         dur_str = format_duration(duration) if duration > 0 else self.sound_info.duration_str
-        self.duration_label.setText(f"{elapsed_str} / {dur_str}")
-
-        self.play_btn.setProperty("playing", "false" if is_paused else "true")
-        self.play_btn.setProperty("paused", "true" if is_paused else "false")
-        self.duration_label.setProperty("playing", "false" if is_paused else "true")
-        self.duration_label.setProperty("paused", "true" if is_paused else "false")
-
-        _repolish(self.play_btn)
-        _repolish(self.stop_btn)
-        _repolish(self.duration_label)
-        self._apply_icons()
+        text = f"{elapsed_str} / {dur_str}"
+        if self.duration_label.text() != text:
+            self.duration_label.setText(text)
 
     def set_stopped(self):
         self._is_playing = False
@@ -827,9 +840,18 @@ class SoundItemWidget(QWidget):
             _repolish(self.duration_label)
             self._apply_icons()
 
-    def update_duration(self):
+    def update_duration(self, duration=None):
+        """
+        Обновить отображаемую длительность.
+
+        duration можно передать явно: в момент сигнала из фонового потока
+        объект SoundInfo ещё может не успеть обновить кеш, поэтому значение
+        приходит вместе с сигналом.
+        """
         if not self._is_playing:
-            self.duration_label.setText(self.sound_info.duration_str)
+            if duration is None:
+                duration = self.sound_info.duration
+            self.duration_label.setText(format_duration(duration))
 
     def update_info(self):
         self.name_label.setText(self.sound_info.display_name)
@@ -1019,12 +1041,20 @@ class SoundListWidget(QListWidget):
                     if ext.lower() in SUPPORTED_FORMATS:
                         files.append(filepath)
                 elif os.path.isdir(filepath):
+                    # Ограничиваем обход, чтобы перетаскивание огромной
+                    # папки (например, ~/Music) не подвешивало GUI-поток
+                    max_files = 2000
                     for root, _, filenames in os.walk(filepath):
                         for fname in sorted(filenames):
                             fpath = os.path.join(root, fname)
                             _, ext = os.path.splitext(fpath)
                             if ext.lower() in SUPPORTED_FORMATS:
                                 files.append(fpath)
+                                if len(files) >= max_files:
+                                    break
+                        if len(files) >= max_files:
+                            print(f"[SoundListWidget] Слишком много файлов, обход папки остановлен: {filepath}")
+                            break
 
             if files:
                 self.files_dropped.emit(files)

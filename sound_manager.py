@@ -7,6 +7,7 @@ import os
 import subprocess
 import json
 import threading
+import queue
 from typing import Optional, Tuple, Callable
 
 from pynput import keyboard
@@ -26,13 +27,31 @@ def is_supported_format(filepath: str) -> bool:
     return ext.lower() in SUPPORTED_FORMATS
 
 
+def _read_wav_duration(filepath: str) -> Optional[float]:
+    """Быстро вытащить длительность из WAV-заголовка (без запуска процессов)."""
+    try:
+        import wave
+        with wave.open(filepath, "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            if frames > 0 and rate > 0:
+                return frames / float(rate)
+    except Exception:
+        pass
+    return None
+
+
 def get_audio_duration(filepath: str) -> Optional[float]:
     """
-    Получить длительность аудиофайла в секундах через ffprobe.
+    Получить длительность аудиофайла в секундах.
+    Для WAV читает заголовок напрямую, для остальных форматов — через ffprobe.
     Возвращает None если не удалось определить.
     """
     if not os.path.exists(filepath):
         return None
+
+    if os.path.splitext(filepath)[1].lower() == ".wav":
+        return _read_wav_duration(filepath)
 
     try:
         result = subprocess.run(
@@ -56,6 +75,106 @@ def get_audio_duration(filepath: str) -> Optional[float]:
         print(f"[SoundManager] Ошибка получения длительности {filepath}: {e}")
 
     return None
+
+
+class DurationLoader:
+    """
+    Очередь фонового вычисления длительностей звуков.
+
+    Зачем это нужно: `ffprobe` — синхронный внешний процесс, который занимает
+    десятки миллисекунд на файл. Если запускать его прямо в GUI-потоке (как это
+    было при постройке карточек звуков), интерфейс перестаёт отвечать на секунды
+    при создании вкладки, добавлении звуков и переключении вкладок.
+    Здесь длительности считает один фоновый поток-демон, а результат кладётся
+    в кеш, из которого GUI забирает готовые значения и обновляет карточки.
+    """
+
+    def __init__(self):
+        self._queue: "queue.Queue" = queue.Queue()
+        self._cache: dict = {}
+        self._waiters: dict = {}
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def _ensure_worker(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._worker, name="botyaraPAD-DurationLoader", daemon=True
+        )
+        self._thread.start()
+
+    def _worker(self):
+        while True:
+            filepath = self._queue.get()
+            try:
+                duration = get_audio_duration(filepath)
+                with self._lock:
+                    self._cache[filepath] = duration
+                    waiters = self._waiters.pop(filepath, [])
+                for callback in waiters:
+                    try:
+                        callback(filepath, duration)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[DurationLoader] Ошибка в callback: {e}")
+            except Exception as e:  # noqa: BLE001
+                with self._lock:
+                    self._cache[filepath] = None
+                    waiters = self._waiters.pop(filepath, [])
+                print(f"[DurationLoader] Ошибка загрузки длительности {filepath}: {e}")
+                for callback in waiters:
+                    try:
+                        callback(filepath, None)
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                self._queue.task_done()
+
+    def peek(self, filepath: str) -> Tuple[bool, Optional[float]]:
+        """(известно ли значение, значение)."""
+        with self._lock:
+            if filepath in self._cache:
+                return True, self._cache[filepath]
+        return False, None
+
+    def is_pending(self, filepath: str) -> bool:
+        with self._lock:
+            return filepath in self._waiters
+
+    def request(self, filepath: str,
+                callback: Optional[Callable[[str, Optional[float]], None]] = None):
+        """
+        Запросить длительность файла в фоне.
+        callback(filepath, duration) вызывается, когда значение готово
+        (сразу же, если оно уже в кеше, иначе — из рабочего потока).
+        Повторные запросы для одного файла не дублируют работу.
+        """
+        if not filepath:
+            if callback is not None:
+                callback(filepath, None)
+            return
+
+        with self._lock:
+            known = filepath in self._cache
+            cached = self._cache.get(filepath)
+            if not known:
+                self._waiters.setdefault(filepath, [])
+                if callback is not None:
+                    self._waiters[filepath].append(callback)
+                self._queue.put(filepath)
+                self._ensure_worker()
+                return
+
+        if callback is not None:
+            callback(filepath, cached)
+
+    def invalidate(self, filepath: str):
+        """Сбросить закешированную длительность (файл изменился)."""
+        with self._lock:
+            self._cache.pop(filepath, None)
+
+
+DURATION_LOADER = DurationLoader()
 
 
 def format_duration(seconds: Optional[float]) -> str:
@@ -82,6 +201,21 @@ def get_file_display_name(filepath: str) -> str:
     return os.path.basename(filepath)
 
 
+_CONVERT_LOCKS: dict = {}
+_CONVERT_LOCKS_GUARD = threading.Lock()
+
+
+def _stable_path_hash(filepath: str) -> str:
+    """
+    Короткий хеш пути, одинаковый между запусками приложения.
+    Встроенный hash() для строк рандомизируется в каждом процессе
+    (PYTHONHASHSEED), из-за чего кеш WAV-файлов между запусками не работал
+    и временные файлы создавались заново.
+    """
+    import hashlib
+    return hashlib.md5(os.path.abspath(filepath).encode("utf-8", "replace")).hexdigest()[:8]
+
+
 def convert_to_wav_temp(filepath: str, temp_dir: str = "/tmp/botyarapad") -> Optional[str]:
     """
     Конвертировать аудиофайл во временный WAV для воспроизведения через pygame.
@@ -91,41 +225,63 @@ def convert_to_wav_temp(filepath: str, temp_dir: str = "/tmp/botyarapad") -> Opt
 
     # Генерируем имя временного файла
     basename = os.path.splitext(os.path.basename(filepath))[0]
-    # Добавляем хеш пути чтобы избежать коллизий
-    path_hash = str(abs(hash(filepath)))[:8]
+    # Добавляем стабильный хеш пути чтобы избежать коллизий
+    path_hash = _stable_path_hash(filepath)
     temp_path = os.path.join(temp_dir, f"{basename}_{path_hash}.wav")
 
-    # Если уже конвертировали — возвращаем кеш
-    if os.path.exists(temp_path):
-        # Проверяем что оригинал не изменился
-        orig_mtime = os.path.getmtime(filepath)
-        temp_mtime = os.path.getmtime(temp_path)
-        if temp_mtime >= orig_mtime:
-            return temp_path
+    # Один и тот же файл могут конвертировать из разных потоков одновременно —
+    # сериализуем, чтобы не читать недописанный WAV
+    with _CONVERT_LOCKS_GUARD:
+        lock = _CONVERT_LOCKS.setdefault(temp_path, threading.Lock())
 
-    try:
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-y",  # перезаписать если есть
-                "-i", filepath,
-                "-acodec", "pcm_s16le",
-                "-ar", "44100",
-                "-ac", "2",
-                temp_path
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-        if result.returncode == 0:
-            return temp_path
-        else:
+    with lock:
+        # Если уже конвертировали — возвращаем кеш
+        if os.path.exists(temp_path):
+            # Проверяем что оригинал не изменился
+            try:
+                orig_mtime = os.path.getmtime(filepath)
+                temp_mtime = os.path.getmtime(temp_path)
+            except OSError:
+                return None
+            if temp_mtime >= orig_mtime:
+                return temp_path
+
+        # Пишем в .part и переименовываем атомарно: при обрыве ffmpeg
+        # в кеше не останется «недописанный» WAV
+        tmp_out = f"{temp_path}.part"
+        try:
+            result = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",  # перезаписать если есть
+                    "-i", filepath,
+                    "-acodec", "pcm_s16le",
+                    "-ar", 44100,
+                    "-ac", 2,
+                    tmp_out
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            if result.returncode == 0 and os.path.exists(tmp_out):
+                os.replace(tmp_out, temp_path)
+                return temp_path
             print(f"[SoundManager] ffmpeg ошибка: {result.stderr}")
+            if os.path.exists(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
             return None
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        print(f"[SoundManager] Ошибка конвертации {filepath}: {e}")
-        return None
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+            print(f"[SoundManager] Ошибка конвертации {filepath}: {e}")
+            if os.path.exists(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+            return None
 
 
 def cleanup_temp_files(temp_dir: str = "/tmp/botyarapad"):
@@ -138,6 +294,21 @@ def cleanup_temp_files(temp_dir: str = "/tmp/botyarapad"):
                     os.remove(fpath)
         except OSError as e:
             print(f"[SoundManager] Ошибка очистки временных файлов: {e}")
+
+
+# Верхний ряд латинской раскладки: порядок символов соответствует
+# виртуальным кодам клавиш (0x31..0x39, 0x30) — работает на X11 и Wayland.
+_NUMBER_ROW_CHARS = "1234567890"
+
+
+def _char_to_vk(ch: str) -> Optional[int]:
+    """Виртуальный код клавиши (X11/Windows scan-code) для латинского символа."""
+    ch = ch.lower()
+    if "a" <= ch <= "z":
+        return ord(ch.upper())
+    if ch in _NUMBER_ROW_CHARS:
+        return 0x30 + ((_NUMBER_ROW_CHARS.index(ch) + 1) % 10)
+    return None
 
 
 def parse_keybind(keybind_str: str) -> Optional[set]:
@@ -164,9 +335,12 @@ def parse_keybind(keybind_str: str) -> Optional[set]:
     for part in parts:
         if part in key_mapping:
             keys.add(key_mapping[part])
-        elif len(part) == 1:
-            # Обычная клавиша
-            keys.add(keyboard.KeyCode.from_char(part))
+        elif len(part) == 1 and part.isalnum():
+            # Обычная клавиша: используем виртуальный код раскладки (vk),
+            # а не char — иначе бинд не срабатывает при русской раскладке
+            # и с отпущенным Shift/CapsLock (pynput тогда отдаёт другой char).
+            vk = _char_to_vk(part)
+            keys.add(keyboard.KeyCode.from_vk(vk) if vk else keyboard.KeyCode.from_char(part))
         else:
             # Пытаемся как специальную клавишу
             try:
@@ -216,6 +390,7 @@ class SoundInfo:
         self.keybind = keybind  # строка типа "Ctrl+Shift+A"
         self._duration: Optional[float] = None
         self._duration_loaded = False
+        self._duration_lock = threading.Lock()
         self._wav_cache: Optional[str] = None
 
     @property
@@ -235,13 +410,52 @@ class SoundInfo:
         """Существует ли файл."""
         return os.path.exists(self.path)
 
+    def _on_duration_ready(self, duration: Optional[float]):
+        """Callback из DurationLoader (может вызываться из рабочего потока)."""
+        with self._duration_lock:
+            self._duration = duration
+            self._duration_loaded = True
+
+    def request_duration(self, callback: Optional[Callable[["SoundInfo"], None]] = None):
+        """
+        Запросить длительность в фоне (не блокирует GUI).
+        callback(self) вызывается, когда длительность стала известна.
+        """
+        known, value = DURATION_LOADER.peek(self.path)
+        if known:
+            with self._duration_lock:
+                self._duration = value
+                self._duration_loaded = True
+            if callback is not None:
+                callback(self)
+            return
+
+        def _done(_path, duration):
+            self._on_duration_ready(duration)
+            if callback is not None:
+                callback(self)
+
+        DURATION_LOADER.request(self.path, _done)
+
     @property
     def duration(self) -> Optional[float]:
-        """Длительность в секундах (ленивая загрузка)."""
-        if not self._duration_loaded:
-            self._duration = get_audio_duration(self.path)
-            self._duration_loaded = True
-        return self._duration
+        """
+        Длительность в секундах. НИКОГДА не блокирует вызывающий поток:
+        если значение ещё не посчитано, возвращает None и ставит файл
+        в очередь фоновой загрузки (см. DurationLoader).
+        """
+        if self._duration_loaded:
+            return self._duration
+
+        known, value = DURATION_LOADER.peek(self.path)
+        if known:
+            with self._duration_lock:
+                self._duration = value
+                self._duration_loaded = True
+            return value
+
+        self.request_duration()
+        return None
 
     @property
     def duration_str(self) -> str:
@@ -359,7 +573,11 @@ class KeybindManager:
             self._bindings.clear()
 
     def _normalize_key(self, key):
-        """Нормализация клавиш (ctrl_l и ctrl_r -> ctrl_l и т.д.)."""
+        """
+        Привести клавишу к каноническому виду, независимому от раскладки и
+        порядка нажатия: символы переводим в виртуальные коды (vk), правые
+        модификаторы — к левым.
+        """
         if hasattr(key, 'name'):
             name = key.name
             if name in ('ctrl_r',):
@@ -370,7 +588,32 @@ class KeybindManager:
                 return keyboard.Key.shift
             elif name in ('cmd_r', 'cmd_l'):
                 return keyboard.Key.cmd
+            return key
+
+        if isinstance(key, keyboard.KeyCode):
+            if key.vk is not None:
+                return keyboard.KeyCode.from_vk(key.vk)
+            if key.char:
+                vk = _char_to_vk(key.char)
+                if vk:
+                    return keyboard.KeyCode.from_vk(vk)
+                return keyboard.KeyCode.from_char(key.char.lower())
         return key
+
+    @staticmethod
+    def _best_matches(pressed: frozenset, bindings) -> list:
+        """
+        Выбрать сработавшие бинды: только самые «длинные» из тех, все клавиши
+        которых нажаты сейчас. Это одновременно:
+        - не даёт лишним зажатым клавишам блокировать бинд,
+        - не даёт «залипшей» клавише сломать все бинды навсегда,
+        - не даёт комбинации Ctrl+Shift+A дёргать ещё и Ctrl+A.
+        """
+        matched = [b for b in bindings if b and b.issubset(pressed)]
+        if not matched:
+            return []
+        best_len = max(len(b) for b in matched)
+        return [b for b in matched if len(b) == best_len]
 
     def _on_press(self, key):
         """Обработка нажатия клавиши."""
@@ -378,17 +621,20 @@ class KeybindManager:
             return
 
         key = self._normalize_key(key)
+        # Автоповтор клавиши (key repeat) не должен заново запускать звук
+        if key in self._pressed_keys:
+            return
         self._pressed_keys.add(key)
 
-        # Проверяем есть ли совпадение с зарегистрированными комбинациями
         with self._lock:
             current_combo = frozenset(self._pressed_keys)
-            callback = self._bindings.get(current_combo)
-            if callback:
-                try:
-                    callback()
-                except Exception as e:
-                    print(f"[KeybindManager] Ошибка в callback: {e}")
+            for binding in self._best_matches(current_combo, list(self._bindings)):
+                callback = self._bindings.get(binding)
+                if callback:
+                    try:
+                        callback()
+                    except Exception as e:
+                        print(f"[KeybindManager] Ошибка в callback: {e}")
 
     def _on_release(self, key):
         """Обработка отпускания клавиши."""
@@ -397,6 +643,11 @@ class KeybindManager:
 
         key = self._normalize_key(key)
         self._pressed_keys.discard(key)
+
+    def reset_pressed(self):
+        """Сбросить состояние зажатых клавиш (например, после смены фокуса)."""
+        with self._lock:
+            self._pressed_keys.clear()
 
 
 class SoundLibrary:
@@ -457,18 +708,37 @@ class SoundLibrary:
         for tab_idx, (_, sounds) in enumerate(self.tabs):
             for sound_idx, sound in enumerate(sounds):
                 if sound.keybind:
-                    self._register_sound_keybind(tab_idx, sound_idx, sound.keybind)
+                    self._register_sound_keybind(sound, sound.keybind)
 
-    def _register_sound_keybind(self, tab_idx: int, sound_idx: int, keybind: str):
-        """Зарегистрировать биндинг для конкретного звука."""
+    def _register_sound_keybind(self, sound: SoundInfo, keybind: str):
+        """
+        Зарегистрировать биндинг для конкретного звука.
+
+        Callback ищет звук по объекту SoundInfo, а не по «замороженным»
+        tab/sound индексам: иначе после удаления/перемещения звуков бинд
+        продолжал бы запускать уже другой звук или молча ничего не делал.
+        """
         if not keybind or not self._sound_play_callback:
             return
 
         def callback():
-            if self._sound_play_callback:
-                self._sound_play_callback(tab_idx, sound_idx)
+            if self._sound_play_callback is None:
+                return
+            location = self.find_sound_location(sound)
+            if location is None:
+                return
+            tab_idx, sound_idx = location
+            self._sound_play_callback(tab_idx, sound_idx)
 
         self.keybind_manager.register(keybind, callback)
+
+    def find_sound_location(self, sound: SoundInfo) -> Optional[Tuple[int, int]]:
+        """Найти актуальные (tab_index, sound_index) для объекта SoundInfo."""
+        for tab_idx, (_, sounds) in enumerate(self.tabs):
+            for sound_idx, candidate in enumerate(sounds):
+                if candidate is sound:
+                    return tab_idx, sound_idx
+        return None
 
     def get_tab_count(self) -> int:
         """Количество вкладок."""
@@ -593,15 +863,17 @@ class SoundLibrary:
 
     def preload_durations_async(self, tab_index: int, callback=None):
         """
-        Асинхронно загрузить длительности всех звуков во вкладке.
+        Асинхронно (в одном фоновом потоке-очереди) загрузить длительности
+        всех звуков во вкладке.
         callback вызывается после загрузки каждого звука: callback(sound_index).
         """
-        def _load():
-            sounds = self.get_sounds(tab_index)
-            for i, sound in enumerate(sounds):
-                _ = sound.duration  # Триггерит ленивую загрузку
-                if callback:
-                    callback(i)
+        sounds = self.get_sounds(tab_index)
 
-        thread = threading.Thread(target=_load, daemon=True)
-        thread.start()
+        for i, sound in enumerate(sounds):
+            def _done(_sound, idx=i):
+                if callback:
+                    try:
+                        callback(idx)
+                    except Exception:  # noqa: BLE001
+                        pass
+            sound.request_duration(_done)
